@@ -290,7 +290,7 @@ async fn handle_signaling_message(
 
         SignalingMessage::ListHosts => {
             let peers = state.peers.read().await;
-            let hosts: Vec<HostSummary> = peers
+            let mut hosts: Vec<HostSummary> = peers
                 .values()
                 .filter(|p| p.role == DeviceRole::Host)
                 .map(|p| HostSummary {
@@ -301,6 +301,12 @@ async fn handle_signaling_message(
                     active_sessions: p.active_sessions,
                 })
                 .collect();
+            hosts.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.device_id.0.cmp(&b.device_id.0))
+            });
             if let Some(peer) = peers.get(sender_id) {
                 let _ = peer.tx.send(SignalingMessage::HostList { hosts });
             }

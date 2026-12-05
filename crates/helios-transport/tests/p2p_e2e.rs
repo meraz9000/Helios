@@ -251,3 +251,77 @@ async fn quic_direct_p2p_e2e() {
 async fn quic_droplet_udp_relay_fallback_e2e() {
     run_quic_e2e(true).await;
 }
+
+#[tokio::test]
+async fn private_lab_open_enrollment_lists_hosts_sorted_without_tokens() {
+    let (udp_addr, udp_task) = spawn_udp_relay("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .unwrap();
+
+    let state = RelayState::new(
+        RelayConfig {
+            udp_relay_addr: udp_addr.to_string(),
+            allow_open_enrollment: true,
+        },
+        DeviceStore::in_memory(None),
+    );
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let relay_ws_url = format!("ws://{ws_addr}/ws");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Two lab PCs and a Mac client connect with no pairing token
+    let host_b = DeviceIdentity::generate("Lab-Workstation-B");
+    let host_a = DeviceIdentity::generate("lab-alpha");
+    let client_id = DeviceIdentity::generate("MacBook");
+
+    let _sig_b = SignalingClient::connect(
+        &relay_ws_url,
+        &host_b,
+        DeviceRole::Host,
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("host B connects without token");
+
+    let _sig_a = SignalingClient::connect(
+        &relay_ws_url,
+        &host_a,
+        DeviceRole::Host,
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("host A connects without token");
+
+    let mut client_sig = SignalingClient::connect(
+        &relay_ws_url,
+        &client_id,
+        DeviceRole::Client,
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("client connects without token");
+
+    client_sig.send(SignalingMessage::ListHosts).unwrap();
+    let hosts = match timeout(Duration::from_secs(3), client_sig.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        SignalingMessage::HostList { hosts } => hosts,
+        other => panic!("expected HostList, got {other:?}"),
+    };
+
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(hosts[0].name, "lab-alpha");
+    assert_eq!(hosts[1].name, "Lab-Workstation-B");
+
+    server_task.abort();
+    udp_task.abort();
+}

@@ -3,35 +3,33 @@
 //! Double-clicking `helios-host.exe` on Windows:
 //! 1. Requests UAC elevation once (`ShellExecuteW("runas")`) if not already elevated.
 //! 2. Copies itself to `C:\Program Files\Helios\helios-host.exe`.
-//! 3. Generates/loads the persistent Ed25519 identity + unique Access Passcode at
-//!    `C:\ProgramData\Helios\host-identity.json` (and writes `ACCESS_INFO.txt`).
+//! 3. Generates/loads the persistent Ed25519 identity at
+//!    `C:\ProgramData\Helios\host-identity.json` (and writes `HOST_INFO.txt`).
 //! 4. Registers an always-on, auto-restarting elevated Task Scheduler task (`HeliosHost`)
 //!    running in the interactive desktop session (so DXGI GPU capture & Hardware H.264
 //!    work natively without Session 0 black-screen limits!) and starts it immediately
 //!    with zero visible console window.
-//! 5. Displays a native Windows popup with your Host Name, Host ID, and unique Access Passcode.
+//! 5. Displays a native Windows popup confirming this PC is ready for one-click connect.
 
 use std::path::Path;
 
 use helios_proto::DeviceIdentity;
 
-/// Write a human-readable copy of the Host ID and Access Passcode next to the identity file.
-pub fn write_access_info_file(identity_path: &Path, identity: &DeviceIdentity, relay_url: &str) {
+/// Write a human-readable summary of this Host PC next to its identity file.
+pub fn write_host_info_file(identity_path: &Path, identity: &DeviceIdentity, relay_url: &str) {
     let info_path = identity_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join("ACCESS_INFO.txt"))
-        .unwrap_or_else(|| std::path::PathBuf::from("ACCESS_INFO.txt"));
+        .map(|p| p.join("HOST_INFO.txt"))
+        .unwrap_or_else(|| std::path::PathBuf::from("HOST_INFO.txt"));
 
     let contents = format!(
-        "Helios Remote Desktop Host — Connection Details\r\n\
-         ===============================================\r\n\
-         Host Name       : {}\r\n\
-         Host ID         : {}\r\n\
-         Access Passcode : {}\r\n\
-         Relay URL       : {}\r\n\r\n\
-         Open HeliosViewer on your Mac, select this PC, and enter the Access Passcode above.\r\n",
-        identity.name, identity.device_id, identity.access_passcode, relay_url
+        "Helios Remote Desktop Host — Private Lab Mode\r\n\
+         =============================================\r\n\
+         Computer Name : {}\r\n\
+         Relay URL     : {}\r\n\r\n\
+         Open Helios on your Mac — this PC appears automatically and is ready to connect with one click.\r\n",
+        identity.name, relay_url
     );
     let _ = std::fs::write(info_path, contents);
 }
@@ -51,8 +49,7 @@ pub mod win {
     };
     use windows::core::PCWSTR;
 
-    use crate::clipboard::set_host_clipboard_text;
-    use super::write_access_info_file;
+    use super::write_host_info_file;
 
     pub const INSTALL_DIR: &str = r"C:\Program Files\Helios";
     pub const INSTALL_EXE: &str = r"C:\Program Files\Helios\helios-host.exe";
@@ -152,7 +149,7 @@ pub mod win {
         std::fs::create_dir_all(DATA_DIR).context("failed to create C:\\ProgramData\\Helios")?;
 
         let identity = DeviceIdentity::load_or_create(identity_path, host_name)?;
-        write_access_info_file(identity_path, &identity, relay_url);
+        write_host_info_file(identity_path, &identity, relay_url);
 
         // Stop any existing HeliosHost task / process before replacing the binary
         let _ = Command::new("schtasks")
@@ -202,19 +199,13 @@ pub mod win {
             anyhow::bail!("PowerShell Register-ScheduledTask failed: {stderr}");
         }
 
-        // Copy passcode to Windows clipboard for convenience
-        let _ = set_host_clipboard_text(&identity.access_passcode);
-
         let msg = format!(
             "Helios Host is installed and running silently in the background!\n\n\
-             Host Name:  {}\n\
-             Host ID:  {}\n\
-             Access Passcode:  {}\n\n\
-             (The Access Passcode has been copied to your clipboard and saved to:\n\
-             C:\\ProgramData\\Helios\\ACCESS_INFO.txt)\n\n\
+             Computer Name:  {}\n\
+             Relay Server:   {}\n\n\
              It will start automatically every time Windows boots.\n\
-             Open HeliosViewer on your Mac and enter this Access Passcode to connect!",
-            identity.name, identity.device_id, identity.access_passcode
+             Just open Helios on your Mac — this PC will appear automatically and is ready to connect with one click!",
+            identity.name, relay_url
         );
         show_info_box("Helios Remote Desktop Host — Ready!", &msg);
         Ok(())

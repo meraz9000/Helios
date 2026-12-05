@@ -39,7 +39,7 @@ fn default_host_name() -> String {
     about = "Helios Always-On Windows Remote Desktop Host (double-click to install & start)"
 )]
 struct Cli {
-    /// Path to persisted Ed25519 device identity & unique Access Passcode JSON.
+    /// Path to persisted Ed25519 device identity JSON.
     #[arg(long, env = "HELIOS_IDENTITY_PATH")]
     identity: Option<PathBuf>,
 
@@ -94,7 +94,7 @@ enum Command {
         monitor: u32,
     },
 
-    /// Print (or initialize) this PC's Helios Host ID and unique Access Passcode.
+    /// Print (or initialize) this PC's Helios Host identity.
     Identity,
 }
 
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
     let host_name = cli.name.unwrap_or_else(default_host_name);
 
     // Default behavior when double-clicked (no arguments):
-    // On Windows -> seamless one-click install + start hidden background host + show Access Passcode popup!
+    // On Windows -> seamless one-click install + start hidden background host!
     let command = cli.command.unwrap_or_else(|| {
         #[cfg(windows)]
         {
@@ -145,8 +145,8 @@ fn main() -> Result<()> {
             #[cfg(not(windows))]
             {
                 let id = DeviceIdentity::load_or_create(&identity_path, &host_name)?;
-                installer::write_access_info_file(&identity_path, &id, &relay);
-                println!("Host ID: {} | Access Passcode: {}", id.device_id, id.access_passcode);
+                installer::write_host_info_file(&identity_path, &id, &relay);
+                println!("Computer Name: {} | Relay: {} | Ready for one-click connect", id.name, relay);
             }
         }
 
@@ -176,11 +176,11 @@ fn main() -> Result<()> {
             let _ = background;
 
             let identity = DeviceIdentity::load_or_create(&identity_path, &host_name)?;
-            installer::write_access_info_file(&identity_path, &identity, &relay);
+            installer::write_host_info_file(&identity_path, &identity, &relay);
             println!("==========================================");
-            println!("  Helios Host Name : {}", identity.name);
-            println!("  Helios Host ID   : {}", identity.device_id);
-            println!("  Access Passcode  : {}", identity.access_passcode);
+            println!("  Helios Computer  : {}", identity.name);
+            println!("  Relay Server     : {}", relay);
+            println!("  Mode             : Private Lab (one-click connect)");
             println!("==========================================");
 
             let cfg = HostDaemonConfig {
@@ -198,7 +198,7 @@ fn main() -> Result<()> {
 
         Command::Service { relay, monitor } => {
             let identity = DeviceIdentity::load_or_create(&identity_path, &host_name)?;
-            installer::write_access_info_file(&identity_path, &identity, &relay);
+            installer::write_host_info_file(&identity_path, &identity, &relay);
             let cfg = HostDaemonConfig {
                 relay_url: relay,
                 identity,
@@ -221,10 +221,9 @@ fn main() -> Result<()> {
 
         Command::Identity => {
             let identity = DeviceIdentity::load_or_create(&identity_path, &host_name)?;
-            println!("Host Name       : {}", identity.name);
-            println!("Device ID       : {}", identity.device_id);
-            println!("Access Passcode : {}", identity.access_passcode);
-            println!("Key File        : {}", identity_path.display());
+            println!("Computer Name : {}", identity.name);
+            println!("Device ID     : {}", identity.device_id);
+            println!("Key File      : {}", identity_path.display());
         }
     }
 

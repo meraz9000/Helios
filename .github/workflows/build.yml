@@ -122,5 +122,5 @@ jobs:
             release-assets/Helios-macOS.zip \
             release-assets/helios-cli \
             --title "Helios Latest (Windows Host & macOS Liquid Glass App)" \
-            --notes "Windows: Double-click helios-host.exe to install in the background and show your unique Access Passcode. macOS: Unzip Helios-macOS.zip and drag Helios.app into /Applications (or run ./apps/helios-macos/install_macos_app.sh with Xcode)." \
+            --notes "Windows: Double-click helios-host.exe to install in the background. macOS: Unzip Helios-macOS.zip and drag Helios.app into /Applications — your lab PCs appear automatically ready for one-click connect." \
             --latest

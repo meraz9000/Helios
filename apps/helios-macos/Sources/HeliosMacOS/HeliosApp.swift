@@ -32,21 +32,42 @@ enum HeliosQualityMode: UInt8, CaseIterable, Identifiable {
     }
 }
 
+struct LabComputer: Codable, Identifiable, Equatable {
+    let device_id: String
+    var name: String
+    var os: String
+    var online: Bool
+    var active_sessions: UInt32
+
+    var id: String { device_id }
+
+    var osLabel: String {
+        switch os.lowercased() {
+        case "windows": return "Windows"
+        case "macos": return "macOS"
+        case "linux": return "Linux"
+        default: return os.isEmpty ? "PC" : os.capitalized
+        }
+    }
+
+    var iconName: String {
+        switch os.lowercased() {
+        case "windows": return "pc"
+        case "macos": return "laptopcomputer"
+        default: return "desktopcomputer"
+        }
+    }
+}
+
 @MainActor
 final class HeliosSessionViewModel: ObservableObject {
     @Published var relayURL: String = "wss://137-184-27-200.sslip.io/ws"
-    @Published var targetHostID: String = "" {
-        didSet {
-            if !targetHostID.isEmpty,
-               let saved = UserDefaults.standard.string(forKey: "helios.passcode.\(targetHostID)")
-            {
-                accessPasscode = saved
-            }
-        }
-    }
-    @Published var accessPasscode: String = ""
-    @Published var onlineHosts: [OnlineHostInfo] = []
+    @Published var computers: [LabComputer] = []
+    @Published var activeHostID: String? = nil
+    @Published var activeHostName: String = ""
     @Published var isRefreshingHosts: Bool = false
+    @Published var hasCompletedInitialScan: Bool = false
+    @Published var relayReachable: Bool = true
     @Published var selectedMode: HeliosQualityMode = .auto {
         didSet { bridge.setQualityMode(selectedMode.rawValue) }
     }
@@ -63,25 +84,37 @@ final class HeliosSessionViewModel: ObservableObject {
     @Published var rttMs: Double = 0
     @Published var bitrateKbps: Int = 0
     @Published var fps: Double = 0
-    @Published var statusMessage: String = "Scanning for your Windows PC..."
+    @Published var statusMessage: String = "Scanning for your computers..."
+    @Published var connectionError: String? = nil
 
     let renderer: HeliosMetalRenderer?
     let bridge: HeliosRustBridge
 
+    private static let relayURLDefaultsKey = "helios.relayURL"
+    private static let knownComputersDefaultsKey = "helios.knownComputers"
+
+    private var targetHostID: String = ""
     private var userRequestedDisconnect = false
     private var wantConnected = false
+    private var hasConnectedCurrentSession = false
     private var reconnectDelaySecs: Double = 2.0
     private var reconnectWorkItem: DispatchWorkItem?
     private var wakeObserver: NSObjectProtocol?
+    private var pollTask: Task<Void, Never>?
+    private var refreshInFlight = false
 
     init() {
         let device = MTLCreateSystemDefaultDevice()
         self.renderer = device.flatMap { HeliosMetalRenderer(device: $0) }
         self.bridge = HeliosRustBridge(renderer: self.renderer)
 
-        if let savedRelay = UserDefaults.standard.string(forKey: "helios.relayURL"), !savedRelay.isEmpty {
+        if let savedRelay = UserDefaults.standard.string(forKey: Self.relayURLDefaultsKey),
+           !savedRelay.isEmpty
+        {
             self.relayURL = savedRelay
         }
+
+        self.computers = Self.loadKnownComputers()
 
         self.bridge.onTelemetry = { [weak self] t in
             DispatchQueue.main.async {
@@ -117,140 +150,286 @@ final class HeliosSessionViewModel: ObservableObject {
                 case 2:
                     self.isConnected = true
                     self.isConnecting = false
+                    self.hasConnectedCurrentSession = true
                     self.isUsingRelay = false
+                    self.connectionError = nil
                     self.reconnectDelaySecs = 2.0
                     self.connectionPath = "Direct P2P"
-                    self.saveCurrentPasscode()
+                    UserDefaults.standard.set(self.relayURL, forKey: Self.relayURLDefaultsKey)
                 case 3:
                     self.isConnected = true
                     self.isConnecting = false
+                    self.hasConnectedCurrentSession = true
                     self.isUsingRelay = true
+                    self.connectionError = nil
                     self.reconnectDelaySecs = 2.0
                     self.connectionPath = "Relay"
-                    self.saveCurrentPasscode()
+                    UserDefaults.standard.set(self.relayURL, forKey: Self.relayURLDefaultsKey)
                 case 1:
                     self.isConnecting = true
+                    self.connectionError = nil
                     self.connectionPath = "Connecting..."
                 default:
                     self.isConnected = false
-                    self.isConnecting = false
                     self.remoteCursor = nil
                     self.connectionPath = "Idle"
                     self.rttMs = 0
                     self.bitrateKbps = 0
                     self.fps = 0
-                    let isBadPasscode = msg.localizedCaseInsensitiveContains("Passcode")
-                    if !isBadPasscode && self.autoReconnect && self.wantConnected && !self.userRequestedDisconnect {
+                    if self.hasConnectedCurrentSession && self.autoReconnect && self.wantConnected && !self.userRequestedDisconnect {
+                        self.isConnecting = true
                         self.scheduleReconnect()
-                    } else if isBadPasscode {
+                    } else {
+                        self.isConnecting = false
                         self.wantConnected = false
+                        self.activeHostID = nil
+                        if code == 4 && !msg.isEmpty {
+                            self.connectionError = msg
+                        }
+                        self.refreshHosts(silent: true)
                     }
                 }
             }
         }
 
-        // Auto-reconnect when macOS wakes from sleep
+        // Auto-reconnect when macOS wakes from sleep (or rescan lobby computers)
         self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.autoReconnect, self.wantConnected else { return }
-                self.statusMessage = "macOS woke from sleep — reconnecting..."
-                self.reconnectNow()
+                guard let self else { return }
+                if self.hasConnectedCurrentSession && self.autoReconnect && self.wantConnected {
+                    self.statusMessage = "macOS woke from sleep — reconnecting..."
+                    self.reconnectNow()
+                } else if !self.isConnected && !self.isConnecting {
+                    self.refreshHosts(silent: true)
+                }
             }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.refreshHosts()
-        }
+        startLobbyPolling()
     }
 
     deinit {
+        pollTask?.cancel()
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
     }
 
-    private func saveCurrentPasscode() {
-        UserDefaults.standard.set(relayURL, forKey: "helios.relayURL")
-        if !targetHostID.isEmpty && !accessPasscode.isEmpty {
-            UserDefaults.standard.set(accessPasscode, forKey: "helios.passcode.\(targetHostID)")
+    private static func loadKnownComputers() -> [LabComputer] {
+        guard let data = UserDefaults.standard.data(forKey: knownComputersDefaultsKey),
+              let decoded = try? JSONDecoder().decode([LabComputer].self, from: data)
+        else {
+            return []
+        }
+        return decoded
+            .map {
+                LabComputer(
+                    device_id: $0.device_id,
+                    name: $0.name,
+                    os: $0.os,
+                    online: false,
+                    active_sessions: 0
+                )
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private func saveKnownComputers() {
+        let toStore = computers.map {
+            LabComputer(
+                device_id: $0.device_id,
+                name: $0.name,
+                os: $0.os,
+                online: false,
+                active_sessions: 0
+            )
+        }
+        if let data = try? JSONEncoder().encode(toStore) {
+            UserDefaults.standard.set(data, forKey: Self.knownComputersDefaultsKey)
         }
     }
 
-    func selectHost(_ host: OnlineHostInfo) {
-        targetHostID = host.device_id
-    }
-
-    func refreshHosts() {
-        let url = relayURL
-        isRefreshingHosts = true
-        statusMessage = "Scanning relay for online Windows PCs..."
-        DispatchQueue.global(qos: .userInitiated).async {
-            let hosts = HeliosRustBridge.listOnlineHosts(relayURL: url, pairingToken: "")
-            DispatchQueue.main.async {
-                self.isRefreshingHosts = false
-                self.onlineHosts = hosts
-                if let first = hosts.first, self.targetHostID.isEmpty {
-                    self.targetHostID = first.device_id
-                }
-                self.statusMessage = hosts.isEmpty
-                    ? "No online Windows Hosts yet — double-click helios-host.exe on your PC"
-                    : "\(hosts.count) Windows Host\(hosts.count == 1 ? "" : "s") online and ready"
+    private func startLobbyPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            while !Task.isCancelled {
+                let shouldContinue: Bool = {
+                    guard let self else { return false }
+                    if !self.isConnected && !self.isConnecting && !self.wantConnected {
+                        self.refreshHosts(silent: self.hasCompletedInitialScan)
+                    }
+                    return true
+                }()
+                if !shouldContinue { return }
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
             }
         }
     }
 
-    func connectOrDisconnect() {
+    func refreshHosts(silent: Bool = false) {
+        guard !refreshInFlight else { return }
+        refreshInFlight = true
+        let url = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !silent {
+            isRefreshingHosts = true
+            statusMessage = "Scanning for your computers..."
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let hosts = HeliosRustBridge.listOnlineHosts(relayURL: url)
+            DispatchQueue.main.async {
+                self.refreshInFlight = false
+                self.isRefreshingHosts = false
+                self.hasCompletedInitialScan = true
+
+                guard let onlineHosts = hosts else {
+                    self.relayReachable = false
+                    self.computers = self.computers.map { comp in
+                        LabComputer(
+                            device_id: comp.device_id,
+                            name: comp.name,
+                            os: comp.os,
+                            online: false,
+                            active_sessions: 0
+                        )
+                    }
+                    if !self.isConnecting {
+                        self.statusMessage = "Can't reach relay server — retrying..."
+                    }
+                    return
+                }
+
+                self.relayReachable = true
+                var mergedByID: [String: LabComputer] = [:]
+                for known in self.computers {
+                    mergedByID[known.device_id] = LabComputer(
+                        device_id: known.device_id,
+                        name: known.name,
+                        os: known.os,
+                        online: false,
+                        active_sessions: 0
+                    )
+                }
+                for host in onlineHosts {
+                    mergedByID[host.device_id] = LabComputer(
+                        device_id: host.device_id,
+                        name: host.name,
+                        os: host.os,
+                        online: true,
+                        active_sessions: host.active_sessions
+                    )
+                }
+
+                let sorted = mergedByID.values.sorted { lhs, rhs in
+                    if lhs.online != rhs.online {
+                        return lhs.online && !rhs.online
+                    }
+                    let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                    if cmp != .orderedSame {
+                        return cmp == .orderedAscending
+                    }
+                    return lhs.device_id < rhs.device_id
+                }
+
+                self.computers = sorted
+                self.saveKnownComputers()
+
+                if !self.isConnecting {
+                    let onlineCount = onlineHosts.count
+                    self.statusMessage = onlineCount == 0
+                        ? "No computers online yet"
+                        : "\(onlineCount) computer\(onlineCount == 1 ? "" : "s") ready"
+                }
+            }
+        }
+    }
+
+    func applyRelayURL() {
+        relayURL = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(relayURL, forKey: Self.relayURLDefaultsKey)
+        connectionError = nil
+        refreshHosts(silent: false)
+    }
+
+    func forgetComputer(_ computer: LabComputer) {
+        computers.removeAll { $0.device_id == computer.device_id }
+        saveKnownComputers()
+    }
+
+    func connect(to computer: LabComputer) {
+        guard computer.online else { return }
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
 
-        if isConnected || wantConnected {
-            userRequestedDisconnect = true
-            wantConnected = false
-            isConnecting = false
-            bridge.disconnect()
-            isConnected = false
-            remoteCursor = nil
-            connectionPath = "Idle"
-            statusMessage = "Disconnected"
-            refreshHosts()
-            return
-        }
-
-        guard !targetHostID.isEmpty else {
-            statusMessage = "Select an online Windows PC or enter its Host ID"
-            return
-        }
-
-        guard !accessPasscode.isEmpty else {
-            statusMessage = "Enter the Host Access Passcode shown by helios-host.exe"
-            return
-        }
-
+        targetHostID = computer.device_id
+        activeHostID = computer.device_id
+        activeHostName = computer.name
+        connectionError = nil
         userRequestedDisconnect = false
         wantConnected = true
+        hasConnectedCurrentSession = false
         reconnectDelaySecs = 2.0
+        UserDefaults.standard.set(relayURL, forKey: Self.relayURLDefaultsKey)
         startConnection()
     }
 
+    func disconnect() {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        userRequestedDisconnect = true
+        wantConnected = false
+        hasConnectedCurrentSession = false
+        isConnecting = false
+        bridge.disconnect()
+        isConnected = false
+        activeHostID = nil
+        remoteCursor = nil
+        connectionPath = "Idle"
+        rttMs = 0
+        bitrateKbps = 0
+        fps = 0
+        connectionError = nil
+        statusMessage = "Disconnected"
+        refreshHosts(silent: true)
+    }
+
+    func connectOrDisconnect() {
+        if isConnected || isConnecting || wantConnected {
+            disconnect()
+            return
+        }
+        if let firstOnline = computers.first(where: { $0.online }) {
+            connect(to: firstOnline)
+        } else {
+            refreshHosts(silent: false)
+        }
+    }
+
     private func startConnection() {
+        guard !targetHostID.isEmpty else { return }
         isConnecting = true
         let ok = bridge.connect(
             relayURL: relayURL,
             hostID: targetHostID,
-            accessPasscode: accessPasscode,
             modeRaw: selectedMode.rawValue
         )
         if ok {
-            statusMessage = "Negotiating QUIC TLS 1.3 tunnel to \(targetHostID)..."
+            let label = activeHostName.isEmpty ? "computer" : activeHostName
+            statusMessage = "Connecting to \(label)..."
         } else {
             isConnecting = false
+            connectionError = "Failed to start Helios QUIC client"
             statusMessage = "Failed to start Helios QUIC client"
-            if autoReconnect && wantConnected {
+            if hasConnectedCurrentSession && autoReconnect && wantConnected {
                 scheduleReconnect()
+            } else {
+                wantConnected = false
+                activeHostID = nil
             }
         }
     }
@@ -293,6 +472,150 @@ final class HeliosSessionViewModel: ObservableObject {
         activeMonitor = (activeMonitor + 1) % 4
         bridge.switchMonitor(activeMonitor)
         statusMessage = "Switched to Windows Monitor #\(activeMonitor)"
+    }
+}
+
+// MARK: - Computer Row Card
+
+private struct LabComputerRow: View {
+    let computer: LabComputer
+    let isConnectingThis: Bool
+    let isBusyOther: Bool
+    let onConnect: () -> Void
+    let onCancel: () -> Void
+    let onForget: () -> Void
+
+    @State private var isHovered = false
+
+    private var canClickRow: Bool {
+        computer.online && !isConnectingThis && !isBusyOther
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(
+                        computer.online
+                            ? Color.orange.opacity(isHovered || isConnectingThis ? 0.28 : 0.18)
+                            : Color.white.opacity(0.06)
+                    )
+                    .frame(width: 42, height: 42)
+                Image(systemName: computer.iconName)
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(computer.online ? Color.orange : Color.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(computer.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(computer.online ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(computer.online ? Color.green : Color.gray.opacity(0.5))
+                        .frame(width: 7, height: 7)
+                    Text(statusSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            if isConnectingThis {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.orange)
+                    Button("Cancel") {
+                        onCancel()
+                    }
+                    .buttonStyle(HeliosGlassButtonStyle())
+                }
+            } else if computer.online {
+                Button {
+                    onConnect()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.fill")
+                        Text("Connect")
+                    }
+                    .frame(minWidth: 88)
+                }
+                .buttonStyle(HeliosGlassButtonStyle(prominent: true, tint: .orange))
+                .disabled(isBusyOther)
+            } else {
+                HStack(spacing: 8) {
+                    Text("Offline")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+
+                    Button {
+                        onForget()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .background(Color.white.opacity(0.06), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove offline computer from list")
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .heliosGlassCard(
+            cornerRadius: 16,
+            tint: isConnectingThis ? .orange : (isHovered && canClickRow ? .orange : nil)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(
+                    isConnectingThis
+                        ? Color.orange.opacity(0.85)
+                        : (isHovered && canClickRow ? Color.orange.opacity(0.45) : Color.clear),
+                    lineWidth: 1.5
+                )
+        }
+        .opacity(computer.online ? (isBusyOther ? 0.55 : 1.0) : 0.72)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+        .onTapGesture {
+            if canClickRow {
+                onConnect()
+            }
+        }
+        .contextMenu {
+            if computer.online {
+                Button("Connect") { onConnect() }
+            } else {
+                Button("Remove from List", role: .destructive) { onForget() }
+            }
+        }
+    }
+
+    private var statusSubtitle: String {
+        if isConnectingThis {
+            return "Connecting · \(computer.osLabel)"
+        }
+        if computer.online {
+            if computer.active_sessions > 0 {
+                return "Online · In Session · \(computer.osLabel)"
+            }
+            return "Online · Ready · \(computer.osLabel)"
+        }
+        return "Offline · \(computer.osLabel)"
     }
 }
 
@@ -372,7 +695,7 @@ private struct HeliosLobbyView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Helios")
                             .font(.system(size: 24, weight: .bold, design: .rounded))
-                        Text("Low-Bandwidth QUIC Remote Desktop")
+                        Text("Private Lab Remote Desktop")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -380,7 +703,7 @@ private struct HeliosLobbyView: View {
                     Spacer()
 
                     Button {
-                        vm.refreshHosts()
+                        vm.refreshHosts(silent: false)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.clockwise")
@@ -397,122 +720,81 @@ private struct HeliosLobbyView: View {
                     .buttonStyle(HeliosGlassButtonStyle())
                 }
 
-                // Online Windows PCs Grid / List
+                // Lab Computers List
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("ONLINE WINDOWS HOSTS")
+                        Text("YOUR COMPUTERS")
                             .font(.system(size: 11, weight: .semibold))
                             .tracking(0.8)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text(vm.statusMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-
-                    if vm.onlineHosts.isEmpty {
-                        HStack(spacing: 12) {
-                            Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
-                                .font(.system(size: 22))
-                                .foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Waiting for Windows Host...")
-                                    .font(.headline)
-                                Text("Double-click helios-host.exe on your Windows PC and click Refresh, or type a Host ID below.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .padding(14)
-                        .heliosGlassCard(cornerRadius: 14)
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(vm.onlineHosts) { host in
-                                    let selected = vm.targetHostID == host.device_id
-                                    Button {
-                                        vm.selectHost(host)
-                                    } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "pc")
-                                                .font(.system(size: 18, weight: .medium))
-                                                .foregroundStyle(selected ? .orange : .primary)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                HStack(spacing: 6) {
-                                                    Text(host.name)
-                                                        .font(.system(size: 13.5, weight: .semibold))
-                                                    Circle()
-                                                        .fill(.green)
-                                                        .frame(width: 7, height: 7)
-                                                }
-                                                Text(host.device_id)
-                                                    .font(.caption.monospaced())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .heliosGlassCard(
-                                            cornerRadius: 14,
-                                            tint: selected ? .orange : nil
-                                        )
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .stroke(
-                                                    selected ? Color.orange.opacity(0.8) : Color.clear,
-                                                    lineWidth: 1.5
-                                                )
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Access Passcode & Connect Row
-                HStack(spacing: 12) {
-                    if vm.onlineHosts.isEmpty {
-                        TextField("Host ID (HL-XXXX-XXXX)", text: $vm.targetHostID)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13, design: .monospaced))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .heliosGlassCard(cornerRadius: 12)
-                            .frame(width: 185)
-                    }
-
-                    HStack(spacing: 8) {
-                        Image(systemName: "key.fill")
-                            .foregroundStyle(.secondary)
-                        SecureField("Host Access Passcode (e.g. K7M9-P2X4-Q8R3)", text: $vm.accessPasscode)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13.5, design: .monospaced))
-                            .onSubmit { vm.connectOrDisconnect() }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .heliosGlassCard(cornerRadius: 12)
-
-                    Button {
-                        vm.connectOrDisconnect()
-                    } label: {
                         HStack(spacing: 6) {
                             if vm.isConnecting {
                                 ProgressView()
-                                    .controlSize(.small)
-                                    .tint(.white)
-                            } else {
-                                Image(systemName: "bolt.fill")
+                                    .controlSize(.mini)
+                                    .tint(.orange)
                             }
-                            Text(vm.isConnecting ? "Connecting" : "Connect")
+                            Text(vm.statusMessage)
+                                .font(.caption)
+                                .foregroundStyle(vm.relayReachable ? Color.secondary : Color.orange)
+                                .lineLimit(1)
                         }
-                        .frame(minWidth: 100)
                     }
-                    .buttonStyle(HeliosGlassButtonStyle(prominent: true, tint: .orange))
+
+                    if vm.computers.isEmpty {
+                        HStack(spacing: 14) {
+                            if !vm.hasCompletedInitialScan {
+                                ProgressView()
+                                    .controlSize(.regular)
+                                    .tint(.orange)
+                                    .frame(width: 28, height: 28)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Looking for your computers...")
+                                        .font(.headline)
+                                    Text("Connecting to your private relay server.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28, height: 28)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Waiting for Lab Computers...")
+                                        .font(.headline)
+                                    Text("Run helios-host.exe on your Windows PCs — they will appear here automatically, ready to connect.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(16)
+                        .heliosGlassCard(cornerRadius: 16)
+                    } else if vm.computers.count > 4 {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            computerListStack
+                        }
+                        .frame(maxHeight: 310)
+                    } else {
+                        computerListStack
+                    }
+
+                    if let error = vm.connectionError, !vm.isConnecting {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.primary.opacity(0.9))
+                                .lineLimit(2)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
                 }
 
                 // Quality Preset + Collapsible Relay Server Settings
@@ -551,14 +833,34 @@ private struct HeliosLobbyView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .heliosGlassCard(cornerRadius: 10)
+                            .onSubmit { vm.applyRelayURL() }
+                        Button("Apply") {
+                            vm.applyRelayURL()
+                        }
+                        .buttonStyle(HeliosGlassButtonStyle())
                     }
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
             .padding(28)
-            .frame(maxWidth: 700)
+            .frame(maxWidth: 660)
             .heliosGlassCard(cornerRadius: 26)
             .padding(32)
+        }
+    }
+
+    private var computerListStack: some View {
+        VStack(spacing: 10) {
+            ForEach(vm.computers) { computer in
+                LabComputerRow(
+                    computer: computer,
+                    isConnectingThis: vm.isConnecting && vm.activeHostID == computer.device_id,
+                    isBusyOther: vm.isConnecting && vm.activeHostID != computer.device_id,
+                    onConnect: { vm.connect(to: computer) },
+                    onCancel: { vm.disconnect() },
+                    onForget: { vm.forgetComputer(computer) }
+                )
+            }
         }
     }
 }
@@ -580,6 +882,10 @@ private struct HeliosFloatingHudBar: View {
                         Circle()
                             .fill(vm.isUsingRelay ? Color.orange : Color.green)
                             .frame(width: 7, height: 7)
+                        if !vm.activeHostName.isEmpty {
+                            Text(vm.activeHostName)
+                                .font(.system(size: 11, weight: .semibold))
+                        }
                         Text(String(format: "%.0fms · %dk", vm.rttMs, vm.bitrateKbps))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         Image(systemName: "chevron.down")
@@ -597,8 +903,14 @@ private struct HeliosFloatingHudBar: View {
                         Circle()
                             .fill(vm.isUsingRelay ? Color.orange : Color.green)
                             .frame(width: 8, height: 8)
+                        if !vm.activeHostName.isEmpty {
+                            Text(vm.activeHostName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("·")
+                                .foregroundStyle(.secondary)
+                        }
                         Text(vm.connectionPath)
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .medium))
                         Text("·")
                             .foregroundStyle(.secondary)
                         Text(String(format: "%.0fms", vm.rttMs))
@@ -664,7 +976,7 @@ private struct HeliosFloatingHudBar: View {
                     }
 
                     Button {
-                        vm.connectOrDisconnect()
+                        vm.disconnect()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .bold))
@@ -722,13 +1034,13 @@ struct HeliosMacOSApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandMenu("Session") {
-                Button(vm.isConnected ? "Disconnect" : "Connect") {
+                Button(vm.isConnected || vm.isConnecting ? "Disconnect" : "Connect") {
                     vm.connectOrDisconnect()
                 }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
 
-                Button("Refresh Online Hosts") {
-                    vm.refreshHosts()
+                Button("Refresh Computers") {
+                    vm.refreshHosts(silent: false)
                 }
                 .keyboardShortcut("r", modifiers: .command)
 

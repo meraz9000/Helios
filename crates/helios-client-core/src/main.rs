@@ -40,18 +40,14 @@ enum Command {
         pairing_token: Option<String>,
     },
 
-    /// Connect to a target Windows Host over QUIC and print live FPS, kbps, and RTT stats.
+    /// Connect to an online lab computer over QUIC and print live FPS, kbps, and RTT stats.
     Connect {
         #[arg(long, env = "HELIOS_RELAY_URL", default_value = "wss://137-184-27-200.sslip.io/ws")]
         relay: String,
 
-        /// Target Windows Host Device ID (e.g., HL-A1B2-C3D4).
-        #[arg(long)]
-        host_id: String,
-
-        /// Unique Host Access Passcode shown by helios-host.exe on the Windows PC.
-        #[arg(long, env = "HELIOS_ACCESS_PASSCODE")]
-        passcode: Option<String>,
+        /// Optional target computer name or Device ID (if omitted, connects to the first online computer).
+        #[arg(long, alias = "host")]
+        host_id: Option<String>,
 
         #[arg(long, env = "HELIOS_PAIRING_TOKEN")]
         pairing_token: Option<String>,
@@ -108,12 +104,12 @@ async fn main() -> Result<()> {
             };
             let hosts = ClientSession::list_online_hosts(&cfg).await?;
             if hosts.is_empty() {
-                println!("No online Hosts currently connected to relay.");
+                println!("No online computers currently connected to relay.");
             } else {
                 for h in hosts {
                     println!(
-                        "{} | {:<18} | {:<8} | active_sessions={}",
-                        h.device_id, h.name, h.os, h.active_sessions
+                        "{:<18} | {:<8} | active_sessions={} | {}",
+                        h.name, h.os, h.active_sessions, h.device_id
                     );
                 }
             }
@@ -122,7 +118,6 @@ async fn main() -> Result<()> {
         Command::Connect {
             relay,
             host_id,
-            passcode,
             pairing_token,
             mode,
             force_relay,
@@ -131,16 +126,38 @@ async fn main() -> Result<()> {
                 relay_url: relay,
                 identity,
                 pairing_token,
-                access_token: passcode,
+                access_token: None,
                 initial_mode: parse_mode(&mode),
                 force_relay,
             };
+
+            let target_id = match host_id {
+                Some(query) if query.starts_with("HL-") => DeviceId(query),
+                Some(query) => {
+                    let hosts = ClientSession::list_online_hosts(&cfg).await?;
+                    hosts
+                        .into_iter()
+                        .find(|h| h.name.eq_ignore_ascii_case(&query))
+                        .map(|h| h.device_id)
+                        .ok_or_else(|| anyhow::anyhow!("No online computer named '{query}' found"))?
+                }
+                None => {
+                    let hosts = ClientSession::list_online_hosts(&cfg).await?;
+                    let first = hosts
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("No online computers available on relay"))?;
+                    println!("Connecting to {}...", first.name);
+                    first.device_id
+                }
+            };
+
             let frames = Arc::new(AtomicU64::new(0));
             let frames_cb = frames.clone();
 
             let (_session, handle) = ClientSession::connect_and_stream(
                 cfg,
-                DeviceId(host_id),
+                target_id,
                 Box::new(move |w, h, _rgba, stats| {
                     let count = frames_cb.fetch_add(1, Ordering::Relaxed) + 1;
                     if count == 1 || count.is_multiple_of(15) {

@@ -44,7 +44,7 @@ final class HeliosRustBridge {
         return dir.appendingPathComponent("client-identity.json").path
     }
 
-    static func listOnlineHosts(relayURL: String, pairingToken: String) -> [OnlineHostInfo] {
+    static func listOnlineHosts(relayURL: String, pairingToken: String = "") -> [OnlineHostInfo]? {
         let idPath = defaultIdentityPath()
         let hostName = Host.current().localizedName ?? "MacBook"
         guard let cPtr = helios_client_list_hosts(
@@ -53,14 +53,14 @@ final class HeliosRustBridge {
             hostName,
             pairingToken.isEmpty ? nil : pairingToken
         ) else {
-            return []
+            return nil
         }
         defer { helios_string_free(cPtr) }
         let jsonStr = String(cString: cPtr)
         guard let data = jsonStr.data(using: .utf8),
               let decoded = try? JSONDecoder().decode([OnlineHostInfo].self, from: data)
         else {
-            return []
+            return nil
         }
         return decoded
     }
@@ -68,7 +68,6 @@ final class HeliosRustBridge {
     func connect(
         relayURL: String,
         hostID: String,
-        accessPasscode: String,
         modeRaw: UInt8
     ) -> Bool {
         disconnect()
@@ -82,7 +81,7 @@ final class HeliosRustBridge {
             idPath,
             clientName,
             nil,
-            accessPasscode.isEmpty ? nil : accessPasscode,
+            nil,
             hostID,
             modeRaw,
             selfPtr,
