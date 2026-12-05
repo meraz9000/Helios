@@ -199,6 +199,31 @@ pub mod win {
             anyhow::bail!("PowerShell Register-ScheduledTask failed: {stderr}");
         }
 
+        // Allow inbound UDP/QUIC for Helios Host in Windows Defender Firewall so direct LAN/P2P works cleanly
+        let _ = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=Helios Remote Desktop Host",
+            ])
+            .output();
+        let _ = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=Helios Remote Desktop Host",
+                "dir=in",
+                "action=allow",
+                &format!("program={INSTALL_EXE}"),
+                "enable=yes",
+                "profile=any",
+            ])
+            .output();
+
         let msg = format!(
             "Helios Host is installed and running silently in the background!\n\n\
              Computer Name:  {}\n\
@@ -222,6 +247,15 @@ pub mod win {
             .output();
         let _ = Command::new("schtasks")
             .args(["/Delete", "/TN", TASK_NAME, "/F"])
+            .output();
+        let _ = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=Helios Remote Desktop Host",
+            ])
             .output();
         let current_pid = std::process::id();
         let ps_kill = format!(

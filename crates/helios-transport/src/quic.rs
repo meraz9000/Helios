@@ -162,6 +162,8 @@ pub struct QuicRendezvous {
     role: PeerRole,
     socket: UdpSocket,
     relay_udp_addr: Option<SocketAddr>,
+    relay_udp_addr_str: String,
+    relay_udp_reachable: bool,
     cert: EphemeralCert,
     local_endpoints: Vec<UdpEndpoint>,
 }
@@ -187,16 +189,23 @@ impl QuicRendezvous {
                 kind: EndpointKind::LocalLan,
             });
         }
-        local_endpoints.push(UdpEndpoint {
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port),
-            kind: EndpointKind::LocalLan,
-        });
 
         let relay_udp_addr = resolve_udp_addr(udp_relay_addr_str).await;
+        // Only advertise 127.0.0.1 when running against a loopback test relay (or if no LAN IP exists),
+        // so remote Windows peers don't probe their own localhost and trigger ICMP WSAECONNRESET errors.
+        if relay_udp_addr.is_some_and(|a| a.ip().is_loopback()) || local_endpoints.is_empty() {
+            local_endpoints.push(UdpEndpoint {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port),
+                kind: EndpointKind::LocalLan,
+            });
+        }
+
+        let mut relay_udp_reachable = false;
         if let Some(relay_addr) = relay_udp_addr {
             if let Some(observed) =
                 discover_observed_addr(&socket, relay_addr, session_id, role.udp_role_byte()).await
             {
+                relay_udp_reachable = true;
                 debug!(%session_id, ?role, %observed, "discovered public NAT UDP endpoint");
                 if !local_endpoints.iter().any(|e| e.addr == observed) {
                     local_endpoints.push(UdpEndpoint {
@@ -222,6 +231,8 @@ impl QuicRendezvous {
                 role,
                 socket,
                 relay_udp_addr,
+                relay_udp_addr_str: udp_relay_addr_str.to_string(),
+                relay_udp_reachable,
                 cert,
                 local_endpoints,
             },
@@ -241,80 +252,204 @@ impl QuicRendezvous {
         remote_endpoints: Vec<UdpEndpoint>,
         force_relay: bool,
     ) -> Result<HeliosPeer> {
-        let punched_peer = if !force_relay && !remote_endpoints.is_empty() {
-            attempt_udp_hole_punch(&self.socket, self.session_id, &remote_endpoints).await
+        let is_loopback_relay = self.relay_udp_addr.is_some_and(|a| a.ip().is_loopback());
+        let probe_endpoints: Vec<UdpEndpoint> = remote_endpoints
+            .into_iter()
+            .filter(|ep| is_loopback_relay || !ep.addr.ip().is_loopback())
+            .collect();
+
+        let punched_peer = if !force_relay && !probe_endpoints.is_empty() {
+            attempt_udp_hole_punch(&self.socket, self.session_id, &probe_endpoints).await
         } else {
             None
         };
 
-        let (std_socket, connect_target, using_relay, proxy_task) =
-            if let Some(direct_addr) = punched_peer {
-                info!(
-                    session_id = %self.session_id,
-                    role = ?self.role,
-                    %direct_addr,
-                    "direct P2P UDP hole-punch succeeded — starting direct QUIC"
-                );
-                let std_sock = self.socket.into_std()?;
-                std_sock.set_nonblocking(true)?;
-                (std_sock, direct_addr, false, None)
-            } else {
-                let relay_addr = self.relay_udp_addr.ok_or_else(|| {
-                    anyhow!("direct P2P UDP hole-punch failed and no droplet UDP relay is configured")
-                })?;
-                info!(
-                    session_id = %self.session_id,
-                    role = ?self.role,
-                    %relay_addr,
-                    "switching to DigitalOcean encrypted QUIC UDP relay fallback"
-                );
-                let (std_sock, proxy_addr, task) = spawn_relay_udp_proxy(
-                    self.socket,
-                    relay_addr,
-                    self.session_id,
-                    self.role.udp_role_byte(),
-                )
-                .await?;
-                (std_sock, proxy_addr, true, Some(task))
-            };
-
         let transport_cfg = build_low_latency_transport_config();
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| anyhow!("no async runtime available for quinn"))?;
 
-        let (endpoint, connection) = match self.role {
+        let (endpoint, connection, using_relay, proxy_task) = match self.role {
             PeerRole::Host => {
-                let server_cfg = build_server_config(&self.cert, transport_cfg)?;
-                let runtime = quinn::default_runtime()
-                    .ok_or_else(|| anyhow!("no async runtime available for quinn"))?;
-                let endpoint = Endpoint::new(
+                // Host listens on BOTH its direct UDP socket AND the droplet UDP relay socket
+                // simultaneously, so Client and Host can never deadlock on a P2P-vs-Relay mismatch.
+                let direct_server_cfg = build_server_config(&self.cert, transport_cfg.clone())?;
+                let direct_std_sock = self.socket.into_std()?;
+                direct_std_sock.set_nonblocking(true)?;
+                let direct_ep = Endpoint::new(
                     EndpointConfig::default(),
-                    Some(server_cfg),
-                    std_socket,
-                    runtime,
+                    Some(direct_server_cfg),
+                    direct_std_sock,
+                    runtime.clone(),
                 )?;
 
-                let incoming = timeout(Duration::from_secs(15), endpoint.accept())
-                    .await
-                    .context("timed out waiting for Client QUIC handshake")?
-                    .ok_or_else(|| anyhow!("QUIC endpoint closed before client connected"))?;
-                let conn = incoming.await.context("Host QUIC TLS handshake failed")?;
-                (endpoint, conn)
-            }
-            PeerRole::Client => {
-                let client_cfg = build_client_config(remote_cert_sha256_hex, transport_cfg)?;
-                let runtime = quinn::default_runtime()
-                    .ok_or_else(|| anyhow!("no async runtime available for quinn"))?;
-                let mut endpoint =
-                    Endpoint::new(EndpointConfig::default(), None, std_socket, runtime)?;
-                endpoint.set_default_client_config(client_cfg);
+                let relay_setup = if let Some(relay_addr) = self.relay_udp_addr {
+                    let relay_outer =
+                        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                            .await
+                            .context("failed to bind fresh UDP socket for relay listener")?;
+                    let (relay_std_sock, _proxy_addr, task) = spawn_relay_udp_proxy(
+                        relay_outer,
+                        relay_addr,
+                        self.session_id,
+                        self.role.udp_role_byte(),
+                    )
+                    .await?;
+                    let relay_server_cfg = build_server_config(&self.cert, transport_cfg)?;
+                    let relay_ep = Endpoint::new(
+                        EndpointConfig::default(),
+                        Some(relay_server_cfg),
+                        relay_std_sock,
+                        runtime,
+                    )?;
+                    Some((relay_ep, task))
+                } else {
+                    None
+                };
 
-                // Brief retry window so Host's Quinn server endpoint is bound on its punched socket
-                let conn = timeout(Duration::from_secs(15), async {
-                    let connecting = endpoint.connect(connect_target, "helios.local")?;
-                    connecting.await.context("Client QUIC TLS handshake failed")
-                })
-                .await
-                .context("timed out connecting QUIC to Host")??;
-                (endpoint, conn)
+                if let Some((relay_ep, relay_task)) = relay_setup {
+                    let accept_direct = async {
+                        while let Some(inc) = direct_ep.accept().await {
+                            if let Ok(conn) = inc.await {
+                                return Ok::<Connection, anyhow::Error>(conn);
+                            }
+                        }
+                        bail!("direct QUIC endpoint closed before client connected")
+                    };
+                    let accept_relay = async {
+                        while let Some(inc) = relay_ep.accept().await {
+                            if let Ok(conn) = inc.await {
+                                return Ok::<Connection, anyhow::Error>(conn);
+                            }
+                        }
+                        bail!("relay QUIC endpoint closed before client connected")
+                    };
+
+                    let winner = timeout(Duration::from_secs(18), async {
+                        tokio::select! {
+                            res = accept_direct => res.map(|conn| (conn, false)),
+                            res = accept_relay => res.map(|conn| (conn, true)),
+                        }
+                    })
+                    .await
+                    .context("timed out waiting for Client QUIC handshake")??;
+
+                    match winner {
+                        (conn, false) => {
+                            relay_ep.close(VarInt::from_u32(0), b"using_direct");
+                            relay_task.abort();
+                            (direct_ep, conn, false, None)
+                        }
+                        (conn, true) => {
+                            direct_ep.close(VarInt::from_u32(0), b"using_relay");
+                            (relay_ep, conn, true, Some(relay_task))
+                        }
+                    }
+                } else {
+                    let incoming = timeout(Duration::from_secs(15), direct_ep.accept())
+                        .await
+                        .context("timed out waiting for Client QUIC handshake")?
+                        .ok_or_else(|| anyhow!("QUIC endpoint closed before client connected"))?;
+                    let conn = incoming.await.context("Host QUIC TLS handshake failed")?;
+                    (direct_ep, conn, false, None)
+                }
+            }
+
+            PeerRole::Client => {
+                // 1. Try Direct P2P QUIC first when bidirectional hole-punch succeeded (fast 4s cap).
+                let direct_attempt = if let Some(direct_addr) = punched_peer {
+                    info!(
+                        session_id = %self.session_id,
+                        %direct_addr,
+                        "direct P2P UDP hole-punch succeeded — attempting direct QUIC"
+                    );
+                    let client_cfg =
+                        build_client_config(remote_cert_sha256_hex.clone(), transport_cfg.clone())?;
+                    let std_sock = self.socket.into_std()?;
+                    std_sock.set_nonblocking(true)?;
+                    let mut ep = Endpoint::new(
+                        EndpointConfig::default(),
+                        None,
+                        std_sock,
+                        runtime.clone(),
+                    )?;
+                    ep.set_default_client_config(client_cfg);
+
+                    match timeout(Duration::from_secs(4), async {
+                        let connecting = ep.connect(direct_addr, "helios.local")?;
+                        connecting.await.context("Direct QUIC TLS handshake failed")
+                    })
+                    .await
+                    {
+                        Ok(Ok(conn)) => Some((ep, conn)),
+                        Ok(Err(err)) => {
+                            warn!(session_id = %self.session_id, "direct QUIC failed ({err:#}) — falling back to relay");
+                            ep.close(VarInt::from_u32(0), b"fallback_relay");
+                            None
+                        }
+                        Err(_) => {
+                            warn!(session_id = %self.session_id, "direct QUIC timed out — falling back to relay");
+                            ep.close(VarInt::from_u32(0), b"fallback_relay");
+                            None
+                        }
+                    }
+                } else {
+                    drop(self.socket);
+                    None
+                };
+
+                if let Some((ep, conn)) = direct_attempt {
+                    (ep, conn, false, None)
+                } else {
+                    // 2. Fall back seamlessly to DigitalOcean encrypted QUIC UDP relay on a fresh socket.
+                    let relay_addr = self.relay_udp_addr.ok_or_else(|| {
+                        anyhow!("direct P2P UDP hole-punch failed and no droplet UDP relay is configured")
+                    })?;
+                    info!(
+                        session_id = %self.session_id,
+                        %relay_addr,
+                        "connecting via DigitalOcean encrypted QUIC UDP relay"
+                    );
+                    let relay_outer =
+                        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                            .await
+                            .context("failed to bind fresh UDP socket for relay client")?;
+                    let (std_sock, proxy_addr, task) = spawn_relay_udp_proxy(
+                        relay_outer,
+                        relay_addr,
+                        self.session_id,
+                        self.role.udp_role_byte(),
+                    )
+                    .await?;
+
+                    let client_cfg =
+                        build_client_config(remote_cert_sha256_hex, transport_cfg)?;
+                    let mut ep = Endpoint::new(EndpointConfig::default(), None, std_sock, runtime)?;
+                    ep.set_default_client_config(client_cfg);
+
+                    let conn_res = timeout(Duration::from_secs(12), async {
+                        let connecting = ep.connect(proxy_addr, "helios.local")?;
+                        connecting.await.context("Client QUIC TLS handshake failed")
+                    })
+                    .await;
+
+                    match conn_res {
+                        Ok(Ok(conn)) => (ep, conn, true, Some(task)),
+                        Ok(Err(err)) => {
+                            task.abort();
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            task.abort();
+                            if !self.relay_udp_reachable {
+                                bail!(
+                                    "Cannot reach UDP relay ({}) — check that UDP port is open on the relay server/firewall",
+                                    self.relay_udp_addr_str
+                                );
+                            }
+                            bail!("Timed out completing QUIC handshake with Host");
+                        }
+                    }
+                }
             }
         };
 
@@ -557,6 +692,10 @@ fn build_low_latency_transport_config() -> Arc<TransportConfig> {
     transport.max_idle_timeout(Some(Duration::from_secs(20).try_into().unwrap()));
     transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
     transport.datagram_send_buffer_size(1024 * 1024);
+    // Keep QUIC UDP payloads at 1200 bytes so QUIC + 22-byte HLP1 relay header + IP/UDP (1250 B)
+    // never exceeds VPN tunnel MTUs (WireGuard/IPsec/OpenVPN >= 1280 B).
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
     Arc::new(transport)
 }
 
@@ -640,7 +779,7 @@ async fn discover_observed_addr(
 }
 
 /// Simultaneous UDP hole-punching across remote LAN & public endpoints.
-/// Returns the first remote `SocketAddr` that completes a bidirectional probe/ack.
+/// Returns the first remote `SocketAddr` that confirms true bidirectional reachability via `PunchAck`.
 async fn attempt_udp_hole_punch(
     socket: &UdpSocket,
     session_id: Uuid,
@@ -648,10 +787,10 @@ async fn attempt_udp_hole_punch(
 ) -> Option<SocketAddr> {
     let probe = encode_punch_probe(session_id, false);
     let ack = encode_punch_probe(session_id, true);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1000);
     let mut ticker = tokio::time::interval(Duration::from_millis(75));
     let mut buf = [0u8; 2048];
-    let mut confirmed_addr: Option<SocketAddr> = None;
+    let mut extra_targets: Vec<SocketAddr> = Vec::new();
 
     while tokio::time::Instant::now() < deadline {
         tokio::select! {
@@ -659,10 +798,8 @@ async fn attempt_udp_hole_punch(
                 for ep in remote_endpoints {
                     let _ = socket.send_to(&probe, ep.addr).await;
                 }
-                if let Some(addr) = confirmed_addr {
-                    // Send one final ack before returning so the remote peer also unblocks immediately
-                    let _ = socket.send_to(&ack, addr).await;
-                    return Some(addr);
+                for addr in &extra_targets {
+                    let _ = socket.send_to(&probe, *addr).await;
                 }
             }
             res = socket.recv_from(&mut buf) => {
@@ -671,9 +808,15 @@ async fn attempt_udp_hole_punch(
                         Some(DecodedUdpPacket::PunchProbe { session_id: sid }) if sid == session_id => {
                             let _ = socket.send_to(&ack, src).await;
                             let _ = socket.send_to(&ack, src).await;
-                            confirmed_addr = Some(src);
+                            if !extra_targets.contains(&src)
+                                && !remote_endpoints.iter().any(|e| e.addr == src)
+                            {
+                                extra_targets.push(src);
+                            }
                         }
                         Some(DecodedUdpPacket::PunchAck { session_id: sid }) if sid == session_id => {
+                            // Confirm back to the peer before returning so both sides observe PunchAck.
+                            let _ = socket.send_to(&ack, src).await;
                             let _ = socket.send_to(&ack, src).await;
                             return Some(src);
                         }
@@ -684,7 +827,17 @@ async fn attempt_udp_hole_punch(
         }
     }
 
-    confirmed_addr
+    None
+}
+
+fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
 }
 
 /// Local loopback UDP proxy that transparently encapsulates Quinn's encrypted QUIC
@@ -699,7 +852,6 @@ async fn spawn_relay_udp_proxy(
     SocketAddr,
     tokio::task::JoinHandle<()>,
 )> {
-    // Re-register with the relay to guarantee our NAT mapping is fresh
     let reg = encode_register(session_id, role_byte);
     let _ = outer_socket.send_to(&reg, relay_addr).await;
 
@@ -709,48 +861,71 @@ async fn spawn_relay_udp_proxy(
     let proxy_sock = UdpSocket::bind("127.0.0.1:0").await?;
     let proxy_addr = proxy_sock.local_addr()?;
 
-    let outer = Arc::new(outer_socket);
-    let proxy = Arc::new(proxy_sock);
-
-    let outer_tx = outer.clone();
-    let proxy_rx = proxy.clone();
-    let t1 = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            match proxy_rx.recv_from(&mut buf).await {
-                Ok((n, _)) => {
-                    let wrapped = encode_relay_quic(session_id, role_byte, &buf[..n]);
-                    if outer_tx.send_to(&wrapped, relay_addr).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let outer_rx = outer;
-    let proxy_tx = proxy;
     let handle = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65536];
+        let mut buf_proxy = vec![0u8; 65536];
+        let mut buf_outer = vec![0u8; 65536];
+        let mut got_peer_packet = false;
+        let mut fast_reg = tokio::time::interval(Duration::from_millis(250));
+        fast_reg.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut keepalive_reg = tokio::time::interval(Duration::from_secs(15));
+        keepalive_reg.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut fast_reg_ticks = 0u32;
+
         loop {
-            match outer_rx.recv_from(&mut buf).await {
-                Ok((n, _)) => {
-                    if let Some(DecodedUdpPacket::RelayQuic {
-                        session_id: sid,
-                        payload,
-                        ..
-                    }) = decode_udp_packet(&buf[..n])
-                        && sid == session_id
-                        && proxy_tx.send_to(payload, quinn_addr).await.is_err()
-                    {
-                        break;
+            tokio::select! {
+                res = proxy_sock.recv_from(&mut buf_proxy) => {
+                    match res {
+                        Ok((n, _)) => {
+                            let wrapped = encode_relay_quic(session_id, role_byte, &buf_proxy[..n]);
+                            if let Err(err) = outer_socket.send_to(&wrapped, relay_addr).await
+                                && !is_transient_udp_error(&err)
+                            {
+                                warn!(%session_id, "relay outer send_to error: {err}");
+                                break;
+                            }
+                        }
+                        Err(err) if is_transient_udp_error(&err) => continue,
+                        Err(err) => {
+                            warn!(%session_id, "relay loopback proxy recv_from error: {err}");
+                            break;
+                        }
                     }
                 }
-                Err(_) => break,
+                res = outer_socket.recv_from(&mut buf_outer) => {
+                    match res {
+                        Ok((n, _)) => {
+                            if let Some(DecodedUdpPacket::RelayQuic {
+                                session_id: sid,
+                                payload,
+                                ..
+                            }) = decode_udp_packet(&buf_outer[..n])
+                                && sid == session_id
+                            {
+                                got_peer_packet = true;
+                                if let Err(err) = proxy_sock.send_to(payload, quinn_addr).await
+                                    && !is_transient_udp_error(&err)
+                                {
+                                    warn!(%session_id, "relay loopback send_to error: {err}");
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) if is_transient_udp_error(&err) => continue,
+                        Err(err) => {
+                            warn!(%session_id, "relay outer recv_from error: {err}");
+                            break;
+                        }
+                    }
+                }
+                _ = fast_reg.tick(), if !got_peer_packet && fast_reg_ticks < 40 => {
+                    fast_reg_ticks += 1;
+                    let _ = outer_socket.send_to(&reg, relay_addr).await;
+                }
+                _ = keepalive_reg.tick() => {
+                    let _ = outer_socket.send_to(&reg, relay_addr).await;
+                }
             }
         }
-        t1.abort();
     });
 
     let std_quinn_sock = quinn_sock.into_std()?;

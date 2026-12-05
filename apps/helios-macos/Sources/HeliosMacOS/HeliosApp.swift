@@ -799,13 +799,21 @@ private struct HeliosLobbyView: View {
 
                 // Quality Preset + Collapsible Relay Server Settings
                 HStack(spacing: 12) {
-                    Picker("Starting Mode", selection: $vm.selectedMode) {
-                        ForEach(HeliosQualityMode.allCases) { mode in
-                            Text(mode.shortLabel).tag(mode)
+                    HStack(spacing: 10) {
+                        Text("Starting Mode")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+
+                        Picker("", selection: $vm.selectedMode) {
+                            ForEach(HeliosQualityMode.allCases) { mode in
+                                Text(mode.shortLabel).tag(mode)
+                            }
                         }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 260)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 340)
 
                     Spacer()
 

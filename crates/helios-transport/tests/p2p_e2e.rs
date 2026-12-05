@@ -10,7 +10,7 @@ use helios_transport::{PeerEvent, PeerRole, QuicRendezvous, SignalingClient};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
-async fn run_quic_e2e(force_relay: bool) {
+async fn run_quic_e2e(host_force_relay: bool, client_force_relay: bool) {
     // 1. Start integrated UDP rendezvous/relay socket + HTTP/WS signaling server
     let (udp_addr, udp_task) = spawn_udp_relay("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -159,14 +159,15 @@ async fn run_quic_e2e(force_relay: bool) {
 
     // 7. Establish encrypted QUIC TLS 1.3 connection concurrently (direct P2P or droplet UDP relay)
     let (host_res, client_res) = tokio::join!(
-        host_rdv.establish(host_remote_cert, host_remote_eps, force_relay),
-        client_rdv.establish(client_remote_cert, client_remote_eps, force_relay)
+        host_rdv.establish(host_remote_cert, host_remote_eps, host_force_relay),
+        client_rdv.establish(client_remote_cert, client_remote_eps, client_force_relay)
     );
     let mut host_peer = host_res.expect("host QUIC establish");
     let mut client_peer = client_res.expect("client QUIC establish");
 
-    assert_eq!(host_peer.using_relay, force_relay);
-    assert_eq!(client_peer.using_relay, force_relay);
+    let expected_relay = host_force_relay || client_force_relay;
+    assert_eq!(host_peer.using_relay, expected_relay);
+    assert_eq!(client_peer.using_relay, expected_relay);
 
     // 8. Stream a Survival/Text Mode dirty-tile frame Host -> Client over QUIC
     let width = 128u32;
@@ -244,12 +245,19 @@ async fn run_quic_e2e(force_relay: bool) {
 
 #[tokio::test]
 async fn quic_direct_p2p_e2e() {
-    run_quic_e2e(false).await;
+    run_quic_e2e(false, false).await;
 }
 
 #[tokio::test]
 async fn quic_droplet_udp_relay_fallback_e2e() {
-    run_quic_e2e(true).await;
+    run_quic_e2e(true, true).await;
+}
+
+#[tokio::test]
+async fn quic_asymmetric_vpn_client_relay_fallback_e2e() {
+    // Simulates VPN/symmetric-NAT/Windows-Firewall where Host expects P2P (force_relay=false)
+    // while Client cannot punch P2P and connects via the droplet UDP relay (force_relay=true).
+    run_quic_e2e(false, true).await;
 }
 
 #[tokio::test]
